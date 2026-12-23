@@ -320,7 +320,7 @@ public class JsonUtilTest {
         String json = "3.1415e+3";
         Object num = JsonUtil.parseJson(json);
         Assert.assertTrue(num instanceof Double);
-        Assert.assertEquals(((Double) num).floatValue(), new Double("3141.5").floatValue());
+        Assert.assertEquals(((Double) num).floatValue(), Double.valueOf("3141.5").floatValue());
     }
     
     @Test
@@ -328,7 +328,7 @@ public class JsonUtilTest {
         String json = "3.1415e-3";
         Object num = JsonUtil.parseJson(json);
         Assert.assertTrue(num instanceof Double);
-        Assert.assertEquals(((Double) num).floatValue(), new Double("0.0031415").floatValue());
+        Assert.assertEquals(((Double) num).floatValue(), Double.valueOf("0.0031415").floatValue());
     }
 
     @Test
@@ -954,5 +954,143 @@ public class JsonUtilTest {
     public void bufferedReaderParserTest() {
         Object obj = JsonUtil.parseJson(new BufferedReader(new StringReader("{}")));
         Assert.assertNotNull(obj);
+    }
+
+    // ------------------------------------------------------------------
+    // Security related tests.
+    // ------------------------------------------------------------------
+
+    @Test
+    public void deepNestingTest() {
+        // Deeply nested data within the limit is parsed without problems.
+        final StringBuilder json = new StringBuilder();
+        for (int i = 0; i < 100; i++) json.append('[');
+        for (int i = 0; i < 100; i++) json.append(']');
+        final Object list = JsonUtil.parseJson(json.toString());
+
+        // Count the nesting depth of the result.
+        Object current = list;
+        int depth = 0;
+        while (current instanceof List) {
+            depth++;
+            final List<?> nested = (List<?>) current;
+            if (nested.isEmpty()) {
+                break;
+            }
+            current = nested.get(0);
+        }
+        Assert.assertEquals(100, depth);
+    }
+
+    @Test
+    public void deepNestingTest2() {
+        // Nesting within the limit (500) is still accepted.
+        final StringBuilder json = new StringBuilder();
+        for (int i = 0; i < 500; i++) json.append('[');
+        for (int i = 0; i < 500; i++) json.append(']');
+        Assert.assertTrue(JsonUtil.parseJson(json.toString()) instanceof List);
+    }
+
+    @Test
+    public void deepNestingTest3() {
+        // Nesting beyond the limit is rejected with a JSON005 error instead
+        // of crashing the parser with a stack overflow error.
+        final StringBuilder json = new StringBuilder();
+        for (int i = 0; i < 501; i++) json.append('[');
+        for (int i = 0; i < 501; i++) json.append(']');
+        try {
+            JsonUtil.parseJson(json.toString());
+            Assert.fail("Expected an IllegalArgumentException because the data is nested too deeply.");
+        } catch (IllegalArgumentException e) {
+            Assert.assertTrue("Expected a JSON005 error, but received: " + e.getMessage(),
+                    e.getMessage().startsWith("JSON005"));
+        } catch (StackOverflowError e) {
+            Assert.fail("The parser is still vulnerable to deeply nested data.");
+        }
+    }
+
+    @Test
+    public void escapingTest() {
+        // Special characters in values must be escaped so that the
+        // generated JSON is valid and can be parsed again.
+        final Map<String, Object> map = new LinkedHashMap<String, Object>();
+        map.put("specials", "line1\nline2 \"quoted\" back\\slash <script> & ampersand\ttab");
+        final String json = JsonUtil.convertToJson(map);
+
+        // The output contains no raw control characters.
+        Assert.assertFalse("The output must not contain a raw newline.", json.contains("\n"));
+
+        // The output can be parsed again and yields the original value.
+        final Object reparsed = JsonUtil.parseJson(json);
+        Assert.assertTrue(reparsed instanceof Map);
+        Assert.assertEquals("line1\nline2 \"quoted\" back\\slash <script> & ampersand\ttab",
+                ((Map<?, ?>) reparsed).get("specials"));
+    }
+
+    @Test
+    public void escapingTest2() {
+        // Special characters in keys must be escaped as well, a quote
+        // in a key must not break the JSON structure.
+        final Map<String, Object> map = new LinkedHashMap<String, Object>();
+        map.put("ke\"y", "val");
+        final String json = JsonUtil.convertToJson(map);
+        final Object reparsed = JsonUtil.parseJson(json);
+        Assert.assertTrue(((Map<?, ?>) reparsed).containsKey("ke\"y"));
+        Assert.assertEquals("val", ((Map<?, ?>) reparsed).get("ke\"y"));
+    }
+
+    @Test
+    public void escapingTest3() {
+        // Rare control characters and the JavaScript line separators
+        // are escaped as unicode escapes.
+        final Map<String, Object> map = new LinkedHashMap<String, Object>();
+        map.put("ctrl", "\u0001\u2028");
+        final String json = JsonUtil.convertToJson(map);
+        Assert.assertTrue(json.contains("\\u0001"));
+        Assert.assertTrue(json.contains("\\u2028"));
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void listIndexLimitTest() {
+        // A very large index in a path is rejected instead of
+        // allocating a huge list.
+        final Map<String, Object> map = new LinkedHashMap<String, Object>();
+        JsonUtil.putObjectInMap("list[1000000000]", map, "boom");
+    }
+
+    @Test
+    public void truncatedErrorContextTest() {
+        // A huge input does not produce a huge exception message.
+        final StringBuilder json = new StringBuilder("[");
+        for (int i = 0; i < 10000; i++) json.append("1,");
+        json.append("BAD]");
+        try {
+            JsonUtil.parseJson(json.toString());
+            Assert.fail("Expected an IllegalArgumentException.");
+        } catch (IllegalArgumentException e) {
+            Assert.assertTrue("The exception message is too long: " + e.getMessage().length(),
+                    e.getMessage().length() < 600);
+        }
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void commentRejectedTest() {
+        // Comments are not part of the JSON syntax, they are rejected.
+        JsonUtil.parseJson("{\"a\" : 1 // comment\n}");
+    }
+
+    @Test
+    public void slashInStringTest() {
+        // Slashes inside strings are perfectly fine.
+        final Object map = JsonUtil.parseJson("{\"url\": \"/images/sun.png\"}");
+        Assert.assertEquals("/images/sun.png", ((Map<?, ?>) map).get("url"));
+    }
+
+    @Test
+    public void floatMissingTest() {
+        // A missing value returns null instead of throwing
+        // a NullPointerException.
+        final Map<String, Object> map = new LinkedHashMap<String, Object>();
+        Assert.assertNull(JsonUtil.getFloatFromMap("does.not.exist", map));
     }
 }

@@ -32,6 +32,17 @@ public final class JsonUtil {
     private static final String JSON002 = "JSON002: Input error during parsing.\nContext: %s X <--ERROR";
     private static final String JSON003 = "JSON003: Expected symbol '%s' but received token/symbol '%s'.\nContext: %s X <--ERROR";
     private static final String JSON004 = "JSON004: The key of a JSON object should be a String.\nContext: %s X <--ERROR";
+    private static final String JSON005 = "JSON005: The data is nested too deeply, the maximum allowed depth is %d.\nContext: %s X <--ERROR";
+
+    // Safety limits.
+    // The limits protect the library against denial of service attacks:
+    // deeply nested data could crash the parser with a stack overflow,
+    // a huge index in a path expression could exhaust the memory.
+    //
+    /** The maximum nesting depth accepted by the parser. */
+    public static final int MAX_PARSE_DEPTH = 500;
+    /** The maximum index accepted when putting values in a list using a path expression. */
+    public static final int MAX_LIST_INDEX = 100000;
 
     // Prevent the utility class from being instantiated.
     //
@@ -91,7 +102,8 @@ public final class JsonUtil {
             count++;
             builder.append(pretty ? indent + INDENT : "");
             builder.append("\"");
-            builder.append(key);
+            // The key is escaped so that special characters cannot break the JSON structure.
+            builder.append(escapeJson(key == null ? NULL_LITERAL : key));
             builder.append("\"");
             builder.append(":");
 
@@ -128,6 +140,59 @@ public final class JsonUtil {
         return builder.toString();
     }
 
+    // Escape a string as the content of a JSON string literal.
+    // Control characters, quotes and backslashes get a JSON escape sequence.
+    // The line separators \u2028 and \u2029 are escaped as well because they
+    // are valid JSON but would break the text when interpreted as JavaScript.
+    // Rare control characters (< 0x20) are escaped as unicode escapes. Note
+    // that this parser does not translate unicode escapes back, they are
+    // meant for other JSON consumers that follow the JSON standard.
+    //
+    private static String escapeJson(String s) {
+        final StringBuilder builder = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i++) {
+            final char c = s.charAt(i);
+            switch (c) {
+            case '"':
+                builder.append("\\\"");
+                break;
+            case '\\':
+                builder.append("\\\\");
+                break;
+            case '\b':
+                builder.append("\\b");
+                break;
+            case '\f':
+                builder.append("\\f");
+                break;
+            case '\n':
+                builder.append("\\n");
+                break;
+            case '\r':
+                builder.append("\\r");
+                break;
+            case '\t':
+                builder.append("\\t");
+                break;
+            case '\u2028':
+                builder.append("\\u2028");
+                break;
+            case '\u2029':
+                builder.append("\\u2029");
+                break;
+            default:
+                if (c < 0x20) {
+                    // Other control characters get a unicode escape because
+                    // they are not allowed literally inside JSON strings.
+                    builder.append(String.format("\\u%04X", (int) c));
+                } else {
+                    builder.append(c);
+                }
+            }
+        }
+        return builder.toString();
+    }
+
     @SuppressWarnings({ "rawtypes", "unchecked" })
     private static String convertToJson(Object obj, boolean pretty, String indent) {
         if (obj == null) {
@@ -149,8 +214,9 @@ public final class JsonUtil {
             // No quotes for booleans.
             return (pretty ? indent : "") + obj.toString();
         } else {
-            // Strings should be quoted.
-            return (pretty ? indent : "") + "\"" + obj.toString().replace("\"", "'") + "\"";
+            // Strings should be quoted and escaped so that special characters
+            // cannot break the JSON structure or inject JSON content.
+            return (pretty ? indent : "") + "\"" + escapeJson(obj.toString()) + "\"";
         }
     }
 
@@ -164,6 +230,9 @@ public final class JsonUtil {
      */
     public static Object parseJson(String data) {
         StreamTokenizer st = new StreamTokenizer(new StringReader(data));
+        // By default the StreamTokenizer treats '/' as a comment character.
+        // Comments are not part of the JSON syntax, so we disable that behavior.
+        st.ordinaryChar('/');
         StringBuilder parsed = new StringBuilder(data.length());
         return parseJson(st, parsed);
     }
@@ -178,6 +247,9 @@ public final class JsonUtil {
      */
     public static Object parseJson(BufferedReader reader) {
         StreamTokenizer st = new StreamTokenizer(reader);
+        // By default the StreamTokenizer treats '/' as a comment character.
+        // Comments are not part of the JSON syntax, so we disable that behavior.
+        st.ordinaryChar('/');
         StringBuilder parsed = new StringBuilder();
         return parseJson(st, parsed);
     }
@@ -185,6 +257,17 @@ public final class JsonUtil {
     // The parsing workhorse.
     //
     protected static Object parseJson(StreamTokenizer st, StringBuilder parsed) {
+        return parseJson(st, parsed, 0);
+    }
+
+    private static Object parseJson(StreamTokenizer st, StringBuilder parsed, int depth) {
+        // A limit on the nesting depth protects the parser against stack
+        // overflow errors. It turns hostile input into a readable
+        // exception instead of a crash.
+        //
+        if (depth >= MAX_PARSE_DEPTH) {
+            throw new IllegalArgumentException(String.format(JSON005, MAX_PARSE_DEPTH, errContext(parsed)));
+        }
         // This is the top-level of the JSON parser, it decides which kind of
         // JSON expression is next in the input stream. The general strategy
         // is to look at the first characters, make a decision about which
@@ -201,12 +284,12 @@ public final class JsonUtil {
                 // The start of a JSON object.
                 //
                 parsed.append("{");
-                return parseJsonObject(st, parsed);
+                return parseJsonObject(st, parsed, depth);
             case '[':
                 // The start of a JSON list.
                 //
                 parsed.append("[");
-                return parseJsonList(st, parsed);
+                return parseJsonList(st, parsed, depth);
             case StreamTokenizer.TT_NUMBER:
                 // Plain JSON Number.
                 // We must take care of exponential notation as well
@@ -274,11 +357,11 @@ public final class JsonUtil {
                     parsed.append("null");
                     return null;
                 } else {
-                    throw new IllegalArgumentException(String.format(JSON001, parsed.toString()));
+                    throw new IllegalArgumentException(String.format(JSON001, errContext(parsed)));
                 }
             }
         } catch (IOException e) {
-            throw new IllegalArgumentException(String.format(JSON002, parsed.toString()), e);
+            throw new IllegalArgumentException(String.format(JSON002, errContext(parsed)), e);
         }
     }
 
@@ -286,7 +369,7 @@ public final class JsonUtil {
     // The first '{' is not in the stream anymore, the top-level parsing routine
     // already read it.
     //
-    private static Map<String, Object> parseJsonObject(StreamTokenizer st, StringBuilder parsed) {
+    private static Map<String, Object> parseJsonObject(StreamTokenizer st, StringBuilder parsed, int depth) {
         // This is the JSON object parser, it parses expressions of the form: {
         // key : value , ... }.
         //
@@ -296,9 +379,9 @@ public final class JsonUtil {
             while (st.ttype != '}') {
                 // Key.
                 st.pushBack();
-                final Object key = parseJson(st, parsed);
+                final Object key = parseJson(st, parsed, depth + 1);
                 if(!(key instanceof String)) {
-                    throw new IllegalArgumentException(String.format(JSON004, parsed.toString()));
+                    throw new IllegalArgumentException(String.format(JSON004, errContext(parsed)));
                 }
 
                 // Colon.
@@ -309,7 +392,7 @@ public final class JsonUtil {
                 parsed.append(':');
 
                 // Value.
-                final Object value = parseJson(st, parsed);
+                final Object value = parseJson(st, parsed, depth + 1);
                 map.put(key.toString(), value);
 
                 // Comma.
@@ -328,7 +411,7 @@ public final class JsonUtil {
             }
             return map;
         } catch (IOException e) {
-            throw new IllegalArgumentException(String.format(JSON002, parsed.toString()), e);
+            throw new IllegalArgumentException(String.format(JSON002, errContext(parsed)), e);
         }
     }
 
@@ -348,18 +431,35 @@ public final class JsonUtil {
         }
     }
 
+    // Limit the error context in exception messages. Without this limit a
+    // huge input would produce a huge exception message that echoes the
+    // entire input into logs.
+    //
+    private static final int MAX_ERR_CONTEXT = 256;
+
+    // Only the tail of the parsed context is reported because the tail
+    // is the location of the error.
+    //
+    private static String errContext(StringBuilder parsed) {
+        if (parsed.length() <= MAX_ERR_CONTEXT) {
+            return parsed.toString();
+        } else {
+            return "..." + parsed.substring(parsed.length() - MAX_ERR_CONTEXT);
+        }
+    }
+
     // Create an error message, the tokenizer did not contain an expected
     // character.
     //
     private static void expectationError(String expected, StreamTokenizer st, StringBuilder parsed) {
-        throw new IllegalArgumentException(String.format(JSON003, expected, errToken(st), parsed.toString()));
+        throw new IllegalArgumentException(String.format(JSON003, expected, errToken(st), errContext(parsed)));
     }
 
     // Parse an object.
     // The first '[' is not in the stream anymore, the top-level parsing routine
     // already read it.
     //
-    private static List<?> parseJsonList(StreamTokenizer st, StringBuilder parsed) {
+    private static List<?> parseJsonList(StreamTokenizer st, StringBuilder parsed, int depth) {
         // This is the JSON list parser, it parses expressions of the form: [
         // val-1, val-2, ... val-n ].
         //
@@ -369,7 +469,7 @@ public final class JsonUtil {
             while (st.ttype != ']') {
                 // Element
                 st.pushBack();
-                Object element = parseJson(st, parsed);
+                Object element = parseJson(st, parsed, depth + 1);
 
                 list.add(element);
 
@@ -389,7 +489,7 @@ public final class JsonUtil {
             }
             return list;
         } catch (IOException e) {
-            throw new IllegalArgumentException(String.format(JSON002, parsed.toString()), e);
+            throw new IllegalArgumentException(String.format(JSON002, errContext(parsed)), e);
         }
     }
 
@@ -560,13 +660,34 @@ public final class JsonUtil {
         return null;
     }
 
+    /**
+     * Utility method to fetch a Float value from a nested Map structure. The
+     * path should have the form "part1.part2.part3".
+     * 
+     * @param path
+     *            The path of the value.
+     * @param map
+     *            The map to get the value from.
+     * @return null or the Float value.
+     */
     public static Float getFloatFromMap(String path, Map<?, ?> map) {
         final PathResolver resolver = compilePath(path);
         return getFloatFromMap(resolver, map);
     }
 
+    /**
+     * Utility method to fetch a Float value from a nested Map structure. The
+     * path should have the form "part1.part2.part3".
+     * 
+     * @param path
+     *            The compiled path of the value.
+     * @param map
+     *            The map to get the value from.
+     * @return null or the Float value.
+     */
     public static Float getFloatFromMap(PathResolver path, Map<?, ?> map) {
-        return getDoubleFromMap(path, map).floatValue();
+        final Double result = getDoubleFromMap(path, map);
+        return result == null ? null : result.floatValue();
     }
 
     /**
@@ -668,8 +789,14 @@ public final class JsonUtil {
     }
 
     // Make the list larger so we can add values in there.
+    // A limit on the capacity protects the library against memory
+    // exhaustion, a huge index in a path would otherwise allocate
+    // a huge list.
     //
     private static void expandIfNecessary(List<Object> list, int capacity) {
+        if (capacity >= MAX_LIST_INDEX) {
+            throw new IllegalArgumentException(String.format("The index %d is too big, the maximum allowed index is %d.", capacity, MAX_LIST_INDEX));
+        }
         int additional = capacity - list.size();
         for (int i = 0; i < additional; i++) {
             list.add(null);
@@ -1122,7 +1249,14 @@ public final class JsonUtil {
                 Matcher indexMatcher = indexFormat.matcher(indices);
                 while (indexMatcher.find()) {
                     String indexRepr = indexMatcher.group(1);
-                    resolvers.add(new IndexResolver(Integer.parseInt(indexRepr)));
+                    try {
+                        resolvers.add(new IndexResolver(Integer.parseInt(indexRepr)));
+                    }
+                    catch (NumberFormatException e) {
+                        // An index that does not fit into an integer is
+                        // rejected with a clear message.
+                        throw new IllegalArgumentException(String.format("The index %s is too big, the maximum allowed index is %d.", indexRepr, Integer.MAX_VALUE));
+                    }
                 }
             }
         }
